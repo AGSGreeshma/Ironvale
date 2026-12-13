@@ -1,12 +1,9 @@
-# Base theme. The detailed treatment is in the CSS injected by ui.py; these
-# values exist so Streamlit's own widgets (inputs, tables, spinners) match the
-# panel/paper palette instead of fighting it.
 [theme]
 base = "light"
-primaryColor = "#2F6F8F"
-backgroundColor = "#E9EAE7"
-secondaryBackgroundColor = "#DDDEDA"
-textColor = "#171C1F"
+primaryColor = "#2563EB"
+backgroundColor = "#F4F6F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1F2D3D"
 font = "sans serif"
 
 [server]

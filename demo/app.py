@@ -641,13 +641,49 @@ def user_scope(user_id: str):
     """What this one user may open. Never says what they may not."""
     user = get_user(user_id)
     if not user:
-        return {"user_id": user_id, "can_open": []}
+        return {"user_id": user_id, "can_open": [], "documents": 0, "machines": 0}
+
+    role, scope = user["role"], user["scope"]
+    docs = [c for c in CORPUS if role in c["allowed_roles"]]
+    with db() as con:
+        if role == "line_supervisor":
+            n_mach = con.execute(
+                "SELECT COUNT(*) FROM machines WHERE line=?", (scope,)
+            ).fetchone()[0]
+        else:
+            n_mach = con.execute("SELECT COUNT(*) FROM machines").fetchone()[0]
+
     return {
         "user_id": user["user_id"],
-        "role": user["role"],
-        "scope": user["scope"],
-        "can_open": can_open_families(user["role"]),
+        "role": role,
+        "scope": scope,
+        "can_open": can_open_families(role),
+        "documents": len({d["doc_id"] for d in docs}),
+        "machines": n_mach,
     }
+
+
+@app.get("/v1/documents")
+def list_documents(user_id: str):
+    """Document index, filtered to what this user may open."""
+    user = get_user(user_id)
+    if not user:
+        return []
+    role = user["role"]
+    seen: dict[str, dict] = {}
+    for c in CORPUS:
+        if role not in c["allowed_roles"]:
+            continue
+        d = seen.setdefault(c["doc_id"], {
+            "doc_id": c["doc_id"], "title": c["title"], "version": c["version"],
+            "effective_date": c["effective_date"], "source": c["source"],
+            "superseded": c["superseded"], "sections": [], "pages": [],
+        })
+        if c.get("section"):
+            d["sections"].append(c["section"])
+        if c.get("page") is not None:
+            d["pages"].append(c["page"])
+    return sorted(seen.values(), key=lambda d: d["doc_id"])
 
 
 @app.post("/v1/ask")

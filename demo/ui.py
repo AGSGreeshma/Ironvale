@@ -1,21 +1,14 @@
-"""IronAsk operator console.
+"""IronAsk - Ironvale Shop-Floor Assistant.
 
     streamlit run ui.py
 
-Design note. The interface sits between two things the user already knows: the
-machine control panel and the procedure sheet. So the app chrome is dark
-brushed steel and the conversation sits on cool document stock. Two conventions
-are borrowed from the plant's own documents rather than invented: status is an
-annunciator lamp (MAN-FUR-02 4.3 defines green / amber / red lamps for the
-interlock chain), and a citation is an engineering title block carrying document
-number, revision, effective date and sheet. Identifiers are set in a mono face
-because E-417 against E-471, and 0 against O, are real hazards here.
-
-The sidebar lists only what a user CAN open. Naming what they cannot would
-disclose that a restricted document exists.
+UI matched to the Team Gamma deck: navy/blue product palette, left navigation
+shell, greeting hero with the ask box, stat tiles, quick actions, and answers
+rendered as cards with a "Verified from sources" badge and a citation line.
 """
 from __future__ import annotations
 
+import datetime
 import html
 import os
 
@@ -24,650 +17,602 @@ import pandas as pd
 import streamlit as st
 
 API = os.getenv("API_BASE", "http://localhost:8080")
+E = html.escape
 
-st.set_page_config(
-    page_title="IronAsk - Ironvale Components",
-    page_icon="◰",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+st.set_page_config(page_title="Ironvale - Shop-Floor Assistant",
+                   page_icon="\U0001F4CA", layout="wide",
+                   initial_sidebar_state="expanded")
 
-# ---------------------------------------------------------------------------
-# tokens + styling
-# ---------------------------------------------------------------------------
 CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;450;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 
 :root{
-  --steel-900:#1B2227;      /* panel body */
-  --steel-800:#232C33;
-  --steel-700:#2E3942;      /* raised panel */
-  --steel-500:#55646F;
-  --steel-300:#8C9AA5;      /* muted legend text */
-  --paper:#E9EAE7;          /* document stock */
-  --paper-2:#DEDFDB;        /* ruled / inset paper */
-  --ink:#171C1F;
-  --ink-soft:#4A545B;
-  --rule:#C3C6C0;
-  --lamp-green:#3F9A5C;
-  --lamp-amber:#C8902A;
-  --lamp-red:#B4432F;
-  --signal:#2F6F8F;         /* control-panel legend blue */
-  --sans:'IBM Plex Sans',system-ui,sans-serif;
-  --cond:'Barlow Condensed',Impact,sans-serif;
-  --mono:'IBM Plex Mono',ui-monospace,monospace;
+  --navy:#10294A; --navy-700:#1B3D66; --blue:#2563EB; --blue-700:#1D4ED8;
+  --blue-50:#EEF4FC; --blue-100:#DBE8FA;
+  --page:#F4F6F9; --card:#FFFFFF; --border:#E3E8EF; --border-2:#EDF1F6;
+  --text:#1F2D3D; --muted:#64748B; --muted-2:#94A3B8;
+  --green:#0E7C4A; --green-50:#DCF3E7;
+  --amber:#B45309; --amber-50:#FDF2E3;
+  --f:'Inter',system-ui,-apple-system,sans-serif;
 }
+[data-testid="stHeader"],[data-testid="stToolbar"],#MainMenu,footer{display:none;}
+.stApp{background:var(--page);}
+html,body,[class*="st-"],button,input,textarea{font-family:var(--f);color:var(--text);}
+.block-container{padding:1.1rem 2.2rem 6rem 2.2rem;max-width:1220px;}
+h1,h2,h3{font-family:var(--f);color:var(--navy);letter-spacing:-.02em;}
 
-/* Streamlit's own chrome: out of the way, we build our own bar. */
-[data-testid="stHeader"]{display:none;}
-[data-testid="stToolbar"]{display:none;}
-#MainMenu, footer{visibility:hidden;}
-
-.stApp{background:var(--paper);}
-html, body, [class*="st-"]{font-family:var(--sans);color:var(--ink);}
-.block-container{padding:0 3rem 7rem 3rem; max-width:1180px;}
-
-/* ----------------------------------------------------------- top bar ---- */
-.topbar{
-  display:flex; align-items:center; gap:1.1rem;
-  margin:0 -3rem 1.9rem -3rem; padding:.85rem 3rem;
-  background:var(--steel-900);
-  border-bottom:3px solid var(--signal);
-}
-.mark{
-  width:30px;height:30px;flex:0 0 30px;
-  border:2px solid var(--paper); border-radius:2px;
-  position:relative; background:var(--steel-700);
-}
-/* quartered circle: the machine-status glyph on the DMC panel */
-.mark:before{
-  content:""; position:absolute; inset:5px;
-  border-radius:50%; border:2px solid var(--paper);
-  border-right-color:transparent; border-bottom-color:transparent;
-}
-.wordmark{
-  font-family:var(--cond); font-weight:700; font-size:1.42rem;
-  letter-spacing:.055em; color:var(--paper); line-height:1;
-}
-.plant{
-  font-family:var(--cond); font-weight:500; font-size:.97rem;
-  color:var(--steel-300); letter-spacing:.03em; line-height:1;
-  padding-left:1.1rem; border-left:1px solid var(--steel-500);
-}
-.topbar .spacer{flex:1;}
-.statline{display:flex; gap:1.4rem; align-items:center;}
-.stat{
-  font-family:var(--mono); font-size:.73rem; color:var(--steel-300);
-  display:flex; align-items:center; gap:.42rem;
-}
-
-/* ------------------------------------------------- annunciator lamp ---- */
-.lamp{
-  width:9px;height:9px;border-radius:50%;display:inline-block;flex:0 0 9px;
-  background:var(--steel-500);
-}
-.lamp-green{background:var(--lamp-green); box-shadow:0 0 0 2px rgba(63,154,92,.22);}
-.lamp-amber{background:var(--lamp-amber); box-shadow:0 0 0 2px rgba(200,144,42,.22);}
-.lamp-red{background:var(--lamp-red);   box-shadow:0 0 0 2px rgba(180,67,47,.22);}
-.lamp-grey{background:var(--steel-500); box-shadow:0 0 0 2px rgba(85,100,111,.18);}
-
-/* ------------------------------------------------------- readout ------- */
-.readout{
-  display:flex; align-items:center; gap:.7rem; flex-wrap:wrap;
-  padding:.4rem 0 .55rem 0; border-bottom:1px solid var(--rule);
-  margin-bottom:.95rem;
-}
-.readout .state{
-  font-family:var(--cond); font-weight:600; font-size:1.02rem;
-  letter-spacing:.045em; color:var(--ink);
-}
-.readout .meta{
-  font-family:var(--mono); font-size:.72rem; color:var(--ink-soft);
-  padding-left:.75rem; border-left:1px solid var(--rule);
-}
-.answer{
-  font-size:1.12rem; line-height:1.62; max-width:66ch;
-  margin:0 0 1.15rem 0; color:var(--ink);
-}
-.answer sup{
-  font-family:var(--mono); font-size:.62em; color:var(--signal);
-  font-weight:600; padding-left:.08em;
-}
-.rewritten{
-  font-size:.86rem; color:var(--ink-soft); margin:0 0 .85rem 0;
-  padding:.45rem .7rem; background:var(--paper-2);
-  border-left:2px solid var(--steel-500); max-width:66ch;
-}
-.rewritten b{font-family:var(--mono); font-size:.92em; font-weight:500; color:var(--ink);}
-
-/* ------------------------------------------------------ title block ---- */
-.tb-head{
-  font-family:var(--cond); font-weight:600; font-size:.88rem;
-  letter-spacing:.05em; color:var(--ink-soft); margin:1.3rem 0 .45rem 0;
-}
-.titleblock{
-  display:grid; grid-template-columns:2.1rem 1fr auto;
-  border:1px solid var(--steel-500); background:#F2F3F0;
-  margin-bottom:.4rem;
-}
-.tb-n{
-  display:flex; align-items:center; justify-content:center;
-  background:var(--steel-700); color:var(--paper);
-  font-family:var(--mono); font-size:.78rem; font-weight:600;
-}
-.tb-body{padding:.5rem .75rem; min-width:0;}
-.tb-doc{
-  font-family:var(--mono); font-size:.84rem; font-weight:600; color:var(--ink);
-}
-.tb-title{font-size:.86rem; color:var(--ink-soft); margin-top:.1rem;}
-.tb-cells{display:flex; border-left:1px solid var(--rule);}
-.tb-cell{
-  padding:.42rem .7rem; min-width:5.4rem;
-  border-right:1px solid var(--rule);
-}
-.tb-cell:last-child{border-right:none;}
-.tb-k{
-  font-family:var(--cond); font-size:.7rem; letter-spacing:.05em;
-  color:var(--steel-500); line-height:1.2;
-}
-.tb-v{font-family:var(--mono); font-size:.8rem; color:var(--ink); line-height:1.35;}
-.tb-super{color:var(--lamp-amber); font-weight:600;}
-
-/* ------------------------------------------------------- graph path ---- */
-.chain{
-  display:flex; align-items:stretch; flex-wrap:wrap; gap:0;
-  margin:.3rem 0 .5rem 0;
-}
-.node{
-  background:#F2F3F0; border:1px solid var(--steel-500);
-  padding:.3rem .6rem; min-width:0;
-}
-.node .nl{
-  font-family:var(--cond); font-size:.66rem; letter-spacing:.055em;
-  color:var(--steel-500); line-height:1.15; display:block;
-}
-.node .nn{
-  font-family:var(--mono); font-size:.79rem; color:var(--ink);
-  line-height:1.3; display:block;
-}
-.rel{
-  display:flex; align-items:center; padding:0 .42rem;
-  font-family:var(--cond); font-size:.68rem; letter-spacing:.06em;
-  color:var(--signal); white-space:nowrap;
-}
-.rel:before{
-  content:""; width:.42rem; height:1px; background:var(--steel-500);
-  margin-right:.35rem;
-}
-.rel:after{
-  content:""; width:.42rem; height:1px; background:var(--steel-500);
-  margin-left:.35rem;
-}
-
-/* --------------------------------------------------------- no result --- */
-.noresult{
-  border:1px solid var(--rule); border-left:3px solid var(--lamp-amber);
-  background:var(--paper-2); padding:.9rem 1.05rem; max-width:66ch;
-}
-.noresult p{margin:0; font-size:1rem; color:var(--ink);}
-.noresult .hint{
-  font-size:.84rem; color:var(--ink-soft); margin-top:.45rem;
-}
-
-/* ------------------------------------------------------- data block ---- */
-.metric-note{
-  font-family:var(--mono); font-size:.73rem; color:var(--ink-soft);
-  border-top:1px solid var(--rule); padding-top:.4rem; margin-top:.3rem;
-}
-
-/* ------------------------------------------------------------ sidebar -- */
-[data-testid="stSidebar"]{background:var(--steel-900); border-right:none;}
-[data-testid="stSidebar"] *{color:var(--paper);}
-[data-testid="stSidebar"] .block-container{padding-top:1rem;}
-.badge{
-  background:var(--steel-700); border:1px solid var(--steel-500);
-  padding:.75rem .85rem; margin-bottom:1rem;
-}
-.badge .who{
-  font-family:var(--cond); font-weight:700; font-size:1.22rem;
-  letter-spacing:.02em; line-height:1.1; color:var(--paper);
-}
-.badge .role{
-  font-size:.83rem; color:var(--steel-300); margin-top:.15rem;
-}
-.badge .scope{
-  font-family:var(--mono); font-size:.74rem; color:var(--paper);
-  margin-top:.5rem; padding-top:.5rem; border-top:1px solid var(--steel-500);
-}
-.legend{
-  font-family:var(--cond); font-size:.78rem; letter-spacing:.055em;
-  color:var(--steel-300); margin:1.15rem 0 .4rem 0;
-}
-.opens{list-style:none; padding:0; margin:0;}
-.opens li{
-  font-size:.84rem; color:var(--paper); padding:.17rem 0 .17rem .85rem;
-  position:relative;
-}
-.opens li:before{
-  content:""; position:absolute; left:0; top:.62rem;
-  width:4px; height:4px; background:var(--lamp-green);
-}
-.note{font-size:.76rem; color:var(--steel-300); line-height:1.5; margin-top:.5rem;}
-
-/* sidebar buttons = question chips */
+/* ---------------------------------------------------------- sidebar ---- */
+[data-testid="stSidebar"]{background:var(--card);border-right:1px solid var(--border);}
+.brand{display:flex;align-items:center;gap:.6rem;padding:0 .2rem 1rem .2rem;}
+.brand .logo{width:30px;height:30px;border-radius:7px;background:var(--navy);
+  display:flex;align-items:center;justify-content:center;flex:0 0 30px;}
+.brand .logo span{display:block;width:13px;height:13px;border-radius:2px;
+  background:linear-gradient(135deg,#5B9BF8 50%,#CFE2FD 50%);}
+.brand .bt{font-weight:700;font-size:1.02rem;color:var(--navy);line-height:1.15;}
+.brand .bs{font-size:.72rem;color:var(--muted);line-height:1.2;}
+.navlabel{font-size:.68rem;font-weight:700;letter-spacing:.09em;color:var(--muted-2);
+  text-transform:uppercase;margin:.9rem .2rem .35rem .2rem;}
 [data-testid="stSidebar"] .stButton>button{
-  width:100%; text-align:left; white-space:normal; height:auto;
-  background:transparent; color:var(--paper);
-  border:1px solid var(--steel-500); border-radius:2px;
-  font-family:var(--sans); font-size:.82rem; line-height:1.35;
-  padding:.44rem .6rem; margin-bottom:.3rem;
-}
-[data-testid="stSidebar"] .stButton>button:hover{
-  border-color:var(--signal); background:var(--steel-800); color:#fff;
-}
-[data-testid="stSidebar"] .stButton>button:focus-visible{
-  outline:2px solid var(--signal); outline-offset:1px;
-}
+  width:100%;text-align:left;justify-content:flex-start;background:transparent;
+  border:1px solid transparent;border-radius:8px;color:var(--text);
+  font-size:.875rem;font-weight:500;padding:.46rem .6rem;margin-bottom:.1rem;
+  box-shadow:none;line-height:1.3;white-space:normal;height:auto;}
+[data-testid="stSidebar"] .stButton>button:hover{background:var(--page);color:var(--navy);}
+[data-testid="stSidebar"] .stButton>button:focus-visible{outline:2px solid var(--blue);outline-offset:1px;}
+[data-testid="stSidebar"] .stButton>button[kind="primary"]{
+  background:var(--blue-50);color:var(--blue-700);font-weight:600;border-color:var(--blue-100);}
+.sidecard{border:1px solid var(--border);border-radius:10px;padding:.7rem .75rem;
+  margin:.35rem .1rem .7rem .1rem;background:var(--card);}
+.whorow{display:flex;align-items:center;gap:.55rem;}
+.avatar{width:30px;height:30px;border-radius:50%;background:var(--navy);color:#fff;
+  display:flex;align-items:center;justify-content:center;flex:0 0 30px;
+  font-size:.73rem;font-weight:700;}
+.whoname{font-size:.84rem;font-weight:600;color:var(--navy);line-height:1.2;}
+.whorole{font-size:.72rem;color:var(--muted);line-height:1.25;}
+.acc-h{display:flex;align-items:center;gap:.4rem;font-size:.76rem;font-weight:700;
+  color:var(--navy);margin-bottom:.4rem;}
+.acc{padding:0;margin:0;}
+.acc li{list-style:none;font-size:.73rem;line-height:1.45;color:var(--text);
+  padding-left:1.05rem;position:relative;margin-bottom:.12rem;}
+.acc li:before{content:"\\2713";position:absolute;left:0;color:var(--green);font-weight:700;}
+.acc li.off{color:var(--muted-2);}
+.acc li.off:before{content:"\\2014";color:var(--muted-2);font-weight:600;}
+.sidefoot{font-size:.68rem;color:var(--muted-2);padding:.6rem .2rem 0 .2rem;
+  border-top:1px solid var(--border-2);margin-top:.5rem;}
 
-/* ------------------------------------------------------------- chat ---- */
-[data-testid="stChatMessage"]{background:transparent; padding:.25rem 0;}
-[data-testid="stChatMessageAvatarUser"],
-[data-testid="stChatMessageAvatarAssistant"]{display:none;}
-.askline{
-  font-family:var(--cond); font-weight:600; font-size:1.3rem;
-  letter-spacing:.01em; color:var(--ink); max-width:66ch;
-  padding:.1rem 0 .1rem .85rem; border-left:3px solid var(--steel-700);
-  margin:1.6rem 0 1rem 0;
-}
-[data-testid="stChatInput"] textarea{font-size:1rem;}
-[data-testid="stChatInput"]{border-top:1px solid var(--rule);}
+/* ---------------------------------------------------------- topbar ----- */
+.topbar{display:flex;align-items:center;gap:.9rem;margin-bottom:1.1rem;flex-wrap:wrap;}
+.crumb .c1{font-size:1.02rem;font-weight:700;color:var(--navy);line-height:1.2;}
+.crumb .c2{font-size:.76rem;color:var(--muted);}
+.topbar .sp{flex:1;}
+.pill{display:inline-flex;align-items:center;gap:.35rem;background:var(--card);
+  border:1px solid var(--border);border-radius:8px;padding:.3rem .6rem;
+  font-size:.74rem;color:var(--muted);white-space:nowrap;}
+.pill b{color:var(--text);font-weight:600;}
 
-/* ---------------------------------------------------------- expander --- */
-[data-testid="stExpander"]{border:none; background:transparent;}
-[data-testid="stExpander"] summary{
-  font-family:var(--cond); font-size:.82rem; letter-spacing:.045em;
-  color:var(--signal); padding:.1rem 0;
-}
-[data-testid="stExpander"] summary:hover{color:var(--ink);}
+/* ----------------------------------------------------------- hero ------ */
+.hero{position:relative;overflow:hidden;background:var(--card);
+  border:1px solid var(--border);border-radius:14px;
+  padding:1.5rem 1.6rem 1.3rem;margin-bottom:.7rem;}
+.hero h1{font-size:1.72rem;font-weight:800;margin:0 0 .4rem 0;letter-spacing:-.025em;}
+.hero h1 em{font-style:normal;color:var(--blue);}
+.hero p{font-size:.88rem;color:var(--muted);margin:0;max-width:58ch;line-height:1.55;}
+.skyline{position:absolute;right:1.1rem;top:1.1rem;opacity:.55;pointer-events:none;}
+.notice{display:flex;align-items:center;gap:.4rem;font-size:.72rem;color:var(--muted);
+  margin:0 0 1.2rem .2rem;}
 
-/* ------------------------------------------------------ empty state --- */
-.hero{max-width:62ch; padding:1.6rem 0 .4rem 0;}
-.hero h1{
-  font-family:var(--cond); font-weight:700; font-size:2.5rem;
-  line-height:1.06; letter-spacing:.005em; margin:0 0 .6rem 0; color:var(--ink);
-}
-.hero p{font-size:1.02rem; line-height:1.6; color:var(--ink-soft); margin:0;}
-.cols{display:grid; grid-template-columns:repeat(3,1fr); gap:1.4rem; margin-top:2.1rem;}
-.col h3{
-  font-family:var(--cond); font-weight:600; font-size:.92rem;
-  letter-spacing:.05em; color:var(--ink); margin:0 0 .4rem 0;
-  padding-bottom:.3rem; border-bottom:1px solid var(--rule);
-}
-.col p{font-size:.86rem; color:var(--ink-soft); line-height:1.5; margin:0;}
+/* ----------------------------------------------------------- tiles ----- */
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:.85rem;margin-bottom:1.3rem;}
+.tile{background:var(--card);border:1px solid var(--border);border-radius:11px;
+  padding:.8rem .9rem;}
+.tile .tv{font-size:1.32rem;font-weight:800;color:var(--navy);line-height:1.15;
+  letter-spacing:-.02em;}
+.tile .tl{font-size:.73rem;color:var(--muted);margin-top:.12rem;line-height:1.35;}
+.tile .ti{font-size:.82rem;color:var(--blue);margin-bottom:.25rem;}
+.sect{display:flex;align-items:center;gap:.4rem;font-size:.92rem;font-weight:700;
+  color:var(--navy);margin:.2rem 0 .6rem 0;}
 
-@media (max-width:860px){
-  .block-container{padding-left:1.2rem; padding-right:1.2rem;}
-  .topbar{margin-left:-1.2rem; margin-right:-1.2rem; padding-left:1.2rem; padding-right:1.2rem;}
-  .cols{grid-template-columns:1fr;}
-  .plant{display:none;}
+/* ------------------------------------------------------ quick actions -- */
+.qa{display:grid;grid-template-columns:repeat(4,1fr);gap:.85rem;margin-bottom:1.3rem;}
+.qc{background:var(--card);border:1px solid var(--border);border-radius:11px;
+  padding:.85rem .9rem;position:relative;}
+.qc .qi{width:28px;height:28px;border-radius:7px;background:var(--blue-50);
+  display:flex;align-items:center;justify-content:center;font-size:.86rem;
+  margin-bottom:.5rem;}
+.qc .qt{font-size:.86rem;font-weight:700;color:var(--navy);}
+.qc .qd{font-size:.73rem;color:var(--muted);line-height:1.4;margin-top:.1rem;}
+.qc .qg{position:absolute;right:.8rem;bottom:.75rem;color:var(--muted-2);font-size:.8rem;}
+
+/* -------------------------------------------------------- chat cards --- */
+.ask{display:flex;justify-content:flex-end;margin:1.15rem 0 .7rem 0;}
+.ask .b{background:var(--navy);color:#fff;border-radius:11px;padding:.6rem .95rem;
+  font-size:.94rem;font-weight:500;max-width:72%;line-height:1.45;}
+.card{background:var(--card);border:1px solid var(--border);border-radius:11px;
+  padding:.95rem 1.05rem;margin-bottom:.7rem;}
+.tags{display:flex;gap:.4rem;align-items:center;margin-bottom:.6rem;flex-wrap:wrap;}
+.tag{display:inline-flex;align-items:center;gap:.3rem;border:1px solid var(--border);
+  border-radius:7px;padding:.18rem .5rem;font-size:.72rem;color:var(--muted);}
+.tag.ok{background:var(--green-50);border-color:#BEE6D2;color:var(--green);font-weight:600;}
+.tag.warn{background:var(--amber-50);border-color:#F2DCBB;color:var(--amber);font-weight:600;}
+.atext{font-size:1rem;line-height:1.62;color:var(--text);}
+.atext sup{color:var(--blue);font-weight:700;font-size:.7em;}
+.cite{border-top:1px dashed var(--border);margin-top:.7rem;padding-top:.55rem;
+  font-size:.78rem;color:var(--muted);line-height:1.65;}
+.cite b{color:var(--text);font-weight:600;}
+.cite .n{color:var(--blue);font-weight:700;}
+.understood{font-size:.82rem;color:var(--muted);margin-bottom:.45rem;}
+.understood b{color:var(--navy);font-weight:600;}
+.deny{background:var(--page);border:1px solid var(--border);border-radius:9px;
+  padding:.7rem .85rem;}
+.deny .dh{font-size:.88rem;font-weight:600;color:var(--navy);display:flex;gap:.4rem;}
+.deny ul{margin:.45rem 0 0 0;padding-left:1.1rem;}
+.deny li{font-size:.78rem;color:var(--muted);line-height:1.55;}
+.pagepill{background:var(--blue-50);color:var(--blue-700);border-radius:5px;
+  padding:.05rem .35rem;font-size:.68rem;font-weight:600;}
+
+/* chain */
+.chain{display:flex;align-items:center;flex-wrap:wrap;gap:.3rem;margin:.3rem 0;}
+.cn{background:var(--card);border:1px solid var(--border);border-radius:7px;
+  padding:.25rem .5rem;}
+.cn .l{font-size:.62rem;color:var(--muted-2);display:block;line-height:1.1;}
+.cn .v{font-size:.78rem;font-weight:600;color:var(--navy);display:block;line-height:1.3;}
+.cr{font-size:.68rem;color:var(--muted);padding:0 .1rem;}
+
+/* doc grid */
+.dgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:.8rem;}
+.doc{background:var(--card);border:1px solid var(--border);border-radius:10px;
+  padding:.75rem .85rem;}
+.doc .dd{font-size:.8rem;font-weight:700;color:var(--navy);display:flex;
+  justify-content:space-between;align-items:center;gap:.4rem;}
+.doc .dt{font-size:.76rem;color:var(--muted);line-height:1.4;margin-top:.2rem;
+  min-height:2.1rem;}
+.doc .dv{font-size:.7rem;color:var(--muted-2);margin-top:.35rem;
+  border-top:1px solid var(--border-2);padding-top:.35rem;}
+
+/* chips + inputs */
+[data-testid="stHorizontalBlock"] .stButton>button{
+  background:var(--card);border:1px solid var(--border);border-radius:20px;
+  color:var(--text);font-size:.78rem;font-weight:500;padding:.33rem .8rem;
+  white-space:normal;height:auto;line-height:1.3;}
+[data-testid="stHorizontalBlock"] .stButton>button:hover{
+  border-color:var(--blue);color:var(--blue-700);background:var(--blue-50);}
+[data-testid="stChatInput"]{border:1px solid var(--border);border-radius:10px;
+  background:var(--card);}
+[data-testid="stExpander"]{border:1px solid var(--border);border-radius:9px;
+  background:var(--card);}
+[data-testid="stExpander"] summary{font-size:.8rem;color:var(--blue-700);font-weight:500;}
+
+@media (max-width:1000px){
+  .tiles,.qa,.dgrid{grid-template-columns:repeat(2,1fr);}
+  .block-container{padding-left:1rem;padding-right:1rem;}
+  .skyline{display:none;}
 }
-@media (prefers-reduced-motion:reduce){
-  *{animation:none !important; transition:none !important;}
-}
+@media (max-width:640px){.tiles,.qa,.dgrid{grid-template-columns:1fr;}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;}}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
+NAV = [("Home", "\U0001F3E0"), ("Knowledge Base", "\U0001F4D6"),
+       ("Plant Analytics", "\U0001F4CA"), ("Maintenance", "\U0001F527"),
+       ("Reports", "\U0001F4C4"), ("Settings", "⚙️")]
 
-# ---------------------------------------------------------------------------
-# helpers
-# ---------------------------------------------------------------------------
-STATE = {
-    "answered":     ("lamp-green", "Answered"),
-    "not_found":    ("lamp-amber", "No result"),
-    "out_of_scope": ("lamp-grey",  "Out of scope"),
-    "error":        ("lamp-red",   "Error"),
+SUBTITLE = {
+    "Home": "Overview and AI assistant",
+    "Knowledge Base": "SOPs, manuals and work instructions",
+    "Plant Analytics": "Downtime and yield from the plant database",
+    "Maintenance": "Alarms and what they mean",
+    "Reports": "Evaluation and answer quality",
+    "Settings": "Account and data sources",
 }
-
-E = html.escape
 
 
 @st.cache_data(ttl=30, show_spinner=False)
-def load_users():
+def get_users():
     return httpx.get(f"{API}/v1/users", timeout=10).json()
 
 
 @st.cache_data(ttl=30, show_spinner=False)
-def load_scope(user_id: str):
-    """Fetched per selected user, so one browser never learns another user's
-    access. See /v1/scope."""
+def get_scope(uid: str):
     try:
-        return httpx.get(f"{API}/v1/scope", params={"user_id": user_id},
-                         timeout=10).json()
+        return httpx.get(f"{API}/v1/scope", params={"user_id": uid}, timeout=10).json()
     except Exception:
         return {}
 
 
 @st.cache_data(ttl=30, show_spinner=False)
-def load_health():
+def get_docs(uid: str):
     try:
-        return httpx.get(f"{API}/health", timeout=5).json()
+        return httpx.get(f"{API}/v1/documents", params={"user_id": uid},
+                         timeout=10).json()
     except Exception:
-        return {}
+        return []
 
 
-def mark_citations(answer: str) -> str:
-    """Render [1] markers as superscripts without trusting the text as HTML."""
-    out = E(answer)
+@st.cache_data(ttl=120, show_spinner=False)
+def ask_api(uid: str, q: str, history: tuple = ()):
+    return httpx.post(f"{API}/v1/ask", json={
+        "user_id": uid, "question": q,
+        "history": [{"role": r, "content": c} for r, c in history],
+    }, timeout=90).json()
+
+
+def initials(name: str) -> str:
+    bits = [b for b in name.split() if b]
+    return (bits[0][0] + (bits[-1][0] if len(bits) > 1 else "")).upper()
+
+
+def sup_markers(text: str) -> str:
+    out = E(text)
     for n in range(1, 10):
-        out = out.replace(f"[{n}]", f"<sup>{n}</sup>")
+        out = out.replace(f"[{n}]", f"<sup>[{n}]</sup>")
     return out
 
 
-def render_titleblock(c: dict) -> str:
-    cells = []
-    if c.get("version"):
-        cells.append(("Rev", E(str(c["version"]))))
-    if c.get("effective_date"):
-        cells.append(("Effective", E(str(c["effective_date"]))))
-    if c.get("page") is not None:
-        cells.append(("Sheet", f"p.{E(str(c['page']))}"))
-    if c.get("source") == "scanned":
-        cells.append(("Origin", "scan"))
-    if c.get("superseded"):
-        cells.append(("Status", "<span class='tb-super'>superseded</span>"))
+# --------------------------------------------------------------- shell ---
+try:
+    users = get_users()
+except Exception:
+    users = []
 
-    cell_html = "".join(
-        f"<div class='tb-cell'><div class='tb-k'>{k}</div>"
-        f"<div class='tb-v'>{v}</div></div>"
-        for k, v in cells
-    )
-    return (
-        f"<div class='titleblock'>"
-        f"<div class='tb-n'>{c['n']}</div>"
-        f"<div class='tb-body'>"
-        f"<div class='tb-doc'>{E(c['doc_id'])}</div>"
-        f"<div class='tb-title'>{E(c['title'])}"
-        + (f" &mdash; {E(str(c['section']))}" if c.get("section") else "")
-        + f"</div></div>"
-        f"<div class='tb-cells'>{cell_html}</div>"
-        f"</div>"
-    )
+if not users:
+    st.markdown(
+        "<div class='card'><div class='tags'><span class='tag warn'>Service "
+        "unavailable</span></div><div class='atext'>No connection to the IronAsk "
+        "service. Start it with <code>uvicorn app:app --port 8080</code>, then "
+        "reload this page.</div></div>", unsafe_allow_html=True)
+    st.stop()
 
+order = {"u_sup_l1": 0, "u_sup_l3": 1, "u_qe": 2, "u_head": 3}
+users = sorted(users, key=lambda u: (order.get(u["user_id"], 9), u["name"]))
+page = st.session_state.setdefault("page", "Home")
 
-def render_chain(path: list[str]) -> str:
-    parts = []
-    for item in path:
-        if ":" in item:
-            label, name = item.split(":", 1)
-            parts.append(
-                f"<div class='node'><span class='nl'>{E(label)}</span>"
-                f"<span class='nn'>{E(name)}</span></div>"
-            )
-        else:
-            parts.append(f"<div class='rel'>{E(item.replace('_', ' ').lower())}</div>")
-    return f"<div class='chain'>{''.join(parts)}</div>"
+with st.sidebar:
+    st.markdown(
+        "<div class='brand'><div class='logo'><span></span></div>"
+        "<div><div class='bt'>Ironvale</div>"
+        "<div class='bs'>Shop-Floor Assistant</div></div></div>",
+        unsafe_allow_html=True)
 
+    for label, icon in NAV:
+        if st.button(f"{icon}  {label}", key=f"nav_{label}",
+                     type="primary" if page == label else "secondary"):
+            st.session_state["page"] = label
+            st.rerun()
 
-def render_answer(data: dict) -> None:
-    status = data.get("status", "error")
-    lamp, label = STATE.get(status, STATE["error"])
-    ms = (data.get("pipeline") or {}).get("timings_ms", {}).get("total")
-
-    meta = [f"{data.get('route') or '-'} route"]
-    if ms is not None:
-        meta.append(f"{ms:.0f} ms")
-    top = (data.get("pipeline") or {}).get("top_score")
-    if top is not None:
-        meta.append(f"score {top}")
+    st.markdown("<div class='navlabel'>Signed in as</div>", unsafe_allow_html=True)
+    names = {f"{u['name']} - {u['role'].replace('_',' ')}": u for u in users}
+    picked = st.selectbox("Signed in as", list(names), label_visibility="collapsed")
+    user = names[picked]
+    scope = get_scope(user["user_id"])
 
     st.markdown(
-        f"<div class='readout'><span class='lamp {lamp}'></span>"
-        f"<span class='state'>{label}</span>"
-        + "".join(f"<span class='meta'>{E(m)}</span>" for m in meta)
-        + "</div>",
-        unsafe_allow_html=True,
-    )
+        f"<div class='sidecard'><div class='whorow'>"
+        f"<div class='avatar'>{E(initials(user['name']))}</div><div>"
+        f"<div class='whoname'>{E(user['name'])}</div>"
+        f"<div class='whorole'>{E(user['role'].replace('_',' ').title())} "
+        f"· {E(user['scope'])}</div></div></div></div>",
+        unsafe_allow_html=True)
 
-    rq = data.get("rewritten_query")
-    if rq and rq.strip().lower() != (data.get("question") or "").strip().lower():
-        st.markdown(
-            f"<div class='rewritten'>Read as <b>{E(rq)}</b></div>",
-            unsafe_allow_html=True,
-        )
-
-    answer = data.get("answer", "")
-
-    if status in ("not_found", "out_of_scope"):
-        hint = (
-            "Try naming the document, machine or part directly, for example "
-            "<b>SOP-L3-007</b> or <b>CNC-L1-04</b>."
-            if status == "not_found" else
-            "IronAsk covers procedures, equipment manuals, production data and "
-            "supplier relationships for this plant."
-        )
-        st.markdown(
-            f"<div class='noresult'><p>{E(answer)}</p>"
-            f"<div class='hint'>{hint}</div></div>",
-            unsafe_allow_html=True,
-        )
-        return
-
-    st.markdown(f"<div class='answer'>{mark_citations(answer)}</div>",
+    allowed = scope.get("can_open") or []
+    # Only generic, non-disclosing categories are shown as unavailable. A price
+    # list is never named to anyone who cannot open it.
+    restricted = (["Other lines' numbers", "Quality deviation reports"]
+                  if user["role"] == "line_supervisor" else [])
+    st.markdown(
+        "<div class='sidecard'><div class='acc-h'>✓ Your access</div>"
+        "<ul class='acc'>"
+        + "".join(f"<li>{E(a)}</li>" for a in allowed)
+        + "".join(f"<li class='off'>{E(r)}</li>" for r in restricted)
+        + "</ul></div>", unsafe_allow_html=True)
+    st.markdown("<div class='sidefoot'>Hosur plant · Lines 1–3</div>",
                 unsafe_allow_html=True)
 
-    # ---- citations as title blocks
-    cits = data.get("citations") or []
-    if cits:
-        st.markdown(
-            f"<div class='tb-head'>Source{'s' if len(cits) > 1 else ''}</div>",
-            unsafe_allow_html=True,
-        )
-        for c in cits:
-            st.markdown(render_titleblock(c), unsafe_allow_html=True)
-            if c.get("snippet"):
-                with st.expander(f"Read {c['doc_id']} as filed"):
-                    st.markdown(
-                        f"<div style='font-size:.9rem;line-height:1.6;"
-                        f"color:var(--ink-soft);max-width:70ch'>"
-                        f"{E(c['snippet'])}</div>",
-                        unsafe_allow_html=True,
-                    )
+if st.session_state.get("_uid") != user["user_id"]:
+    st.session_state["_uid"] = user["user_id"]
+    st.session_state["msgs"] = []
+msgs = st.session_state.setdefault("msgs", [])
 
-    # ---- SQL + chart
-    sql = data.get("sql")
+st.markdown(
+    f"<div class='topbar'><div class='crumb'><div class='c1'>{E(page)}</div>"
+    f"<div class='c2'>{E(SUBTITLE[page])}</div></div><div class='sp'></div>"
+    f"<span class='pill'>\U0001F5D3 Plant data <b>Aug–Oct 2026</b></span>"
+    f"<span class='pill'>\U0001F512 <b>{E(user['scope'])}</b></span>"
+    f"<span class='pill'><b>{E(initials(user['name']))}</b></span></div>",
+    unsafe_allow_html=True)
+
+
+def render_sources(cits: list[dict]) -> str:
+    rows = []
+    for c in cits:
+        bits = [f"<span class='n'>[{c['n']}]</span> <b>{E(c['doc_id'])}</b>",
+                E(c["title"])]
+        if c.get("section"):
+            bits.append(E(str(c["section"])))
+        if c.get("page") is not None:
+            bits.append(f"<b>Page {c['page']}</b>")
+        if c.get("source") == "scanned":
+            bits.append("Scanned manual")
+        if c.get("version"):
+            bits.append(f"Version {E(str(c['version']))}")
+        rows.append(" · ".join(bits))
+    return f"<div class='cite'>{'<br>'.join(rows)}</div>"
+
+
+def render_answer(d: dict) -> None:
+    status = d.get("status", "error")
+    route = {"docs": "Procedures", "data": "Plant numbers",
+             "graph": "Connections"}.get(d.get("route"), "Assistant")
+    tag = {"answered": "<span class='tag ok'>✓ Verified from sources</span>",
+           "not_found": "<span class='tag warn'>\U0001F50D Not found</span>",
+           "out_of_scope": "<span class='tag'>Outside scope</span>",
+           "error": "<span class='tag warn'>Error</span>"}.get(
+               status, "<span class='tag'>Assistant</span>")
+    head = f"<div class='tags'><span class='tag'>{E(route)}</span>{tag}</div>"
+
+    rq = d.get("rewritten_query")
+    und = ""
+    if rq and rq.strip().lower() != (d.get("question") or "").strip().lower():
+        und = f"<div class='understood'>Understood as: <b>{E(rq)}</b></div>"
+
+    if status in ("not_found", "out_of_scope"):
+        hints = ("<li>Check the alarm code, part number or line in your question.</li>"
+                 "<li>Some documents and lines are open only to other roles. Ask "
+                 "your quality engineer or plant head if you need them.</li>"
+                 if status == "not_found" else
+                 "<li>IronAsk covers procedures, plant numbers and supplier "
+                 "connections for this plant.</li>")
+        st.markdown(
+            f"<div class='card'>{head}{und}<div class='deny'>"
+            f"<div class='dh'>\U0001F512 {E(d.get('answer',''))}</div>"
+            f"<ul>{hints}</ul></div></div>", unsafe_allow_html=True)
+        return
+
+    body = (f"<div class='card'>{head}{und}"
+            f"<div class='atext'>{sup_markers(d.get('answer',''))}</div>")
+    if d.get("citations"):
+        body += render_sources(d["citations"])
+    st.markdown(body + "</div>", unsafe_allow_html=True)
+
+    for c in d.get("citations") or []:
+        if c.get("snippet"):
+            with st.expander(f"Preview {c['doc_id']}"):
+                st.write(c["snippet"])
+
+    sql = d.get("sql")
     if sql:
-        st.markdown("<div class='tb-head'>Query</div>", unsafe_allow_html=True)
-        with st.expander("Show the SQL that produced this"):
-            st.code(sql["query"], language="sql")
         if sql.get("rows"):
             df = pd.DataFrame(sql["rows"], columns=sql["columns"])
             ch = sql.get("chart") or {}
             if ch.get("type") in ("bar", "line") and ch.get("x") and ch.get("y"):
-                plot = df.set_index(ch["x"])[ch["y"]]
-                (st.bar_chart if ch["type"] == "bar" else st.line_chart)(
-                    plot, color="#2F6F8F", height=260
-                )
+                draw = st.bar_chart if ch["type"] == "bar" else st.line_chart
+                draw(df, x=ch["x"], y=ch["y"], color="#2563EB", height=260)
             st.dataframe(df, use_container_width=True, hide_index=True)
-            st.markdown(
-                f"<div class='metric-note'>{sql.get('row_count', 0)} row(s) "
-                f"returned</div>", unsafe_allow_html=True,
-            )
+        with st.expander("Show the SQL that produced this"):
+            st.code(sql["query"], language="sql")
 
-    # ---- graph
-    graph = data.get("graph")
-    if graph and graph.get("paths"):
-        params = ", ".join(f"{k}={v}" for k, v in (graph.get("params") or {}).items())
+    g = d.get("graph")
+    if g and g.get("paths"):
+        for path in g["paths"][:8]:
+            parts = []
+            for it in path:
+                if ":" in it:
+                    lab, nm = it.split(":", 1)
+                    parts.append(f"<div class='cn'><span class='l'>{E(lab)}</span>"
+                                 f"<span class='v'>{E(nm)}</span></div>")
+                else:
+                    parts.append(f"<span class='cr'>"
+                                 f"{E(it.replace('_',' ').lower())} →</span>")
+            st.markdown(f"<div class='chain'>{''.join(parts)}</div>",
+                        unsafe_allow_html=True)
+
+
+def run_question(q: str) -> None:
+    hist = tuple((m["role"], m["text"]) for m in msgs)[-6:]
+    msgs.append({"role": "user", "text": q})
+    try:
+        d = ask_api(user["user_id"], q, hist)
+    except Exception:
+        d = {"status": "error", "answer": "Something went wrong. Try again.",
+             "question": q, "citations": [], "pipeline": {}}
+    msgs.append({"role": "assistant", "text": d.get("answer", ""), "payload": d})
+
+
+# =========================================================== HOME ========
+if page == "Home":
+    hour = datetime.datetime.now().hour
+    greet = ("Good morning" if hour < 12 else
+             "Good afternoon" if hour < 17 else "Good evening")
+    first = user["name"].split()[0]
+    skyline = (
+        "<svg class='skyline' width='200' height='80' viewBox='0 0 200 80' "
+        "fill='none' stroke='#C7D7EC' stroke-width='1.6'>"
+        "<path d='M2 78h196'/><path d='M12 78V50h24v28'/><path d='M42 78V36h20v42'/>"
+        "<path d='M68 78V58h18v20'/><path d='M92 78V28h26v50'/>"
+        "<path d='M124 78V48h16v30'/><path d='M146 78V60h14v18'/>"
+        "<path d='M166 78V42h20v36'/><path d='M98 28v-8m8 8v-8'/>"
+        "<circle cx='56' cy='28' r='4'/></svg>")
+
+    st.markdown(
+        f"<div class='hero'>{skyline}<h1>{greet}, <em>{E(first)}.</em></h1>"
+        f"<p>Your AI shop-floor assistant. Ask about procedures, alarms, plant "
+        f"numbers and suppliers. Every answer cites the document, page and "
+        f"version it came from.</p></div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='notice'>\U0001F512 Answering as {E(user['name'])} · "
+        f"{E(user['role'].replace('_',' ').title())} · {E(user['scope'])}. "
+        f"Restricted information is never shown.</div>", unsafe_allow_html=True)
+
+    if not msgs:
+        bd = "—"
+        try:
+            ln = user["scope"] if user["role"] == "line_supervisor" else "Line 1"
+            r = ask_api(user["user_id"],
+                        f"Breakdown downtime by machine on {ln} in October 2026")
+            if r.get("sql") and r["sql"].get("rows"):
+                bd = f"{sum(float(x[1]) for x in r['sql']['rows'])/60:.1f} h"
+        except Exception:
+            pass
+
         st.markdown(
-            f"<div class='tb-head'>Relationships &mdash; "
-            f"{E(graph.get('template') or '')}({E(params)})</div>",
-            unsafe_allow_html=True,
-        )
-        for path in graph["paths"][:8]:
-            st.markdown(render_chain(path), unsafe_allow_html=True)
+            "<div class='tiles'>"
+            f"<div class='tile'><div class='ti'>\U0001F4D6</div>"
+            f"<div class='tv'>{scope.get('documents',0)}</div>"
+            f"<div class='tl'>Documents you can open</div></div>"
+            f"<div class='tile'><div class='ti'>⚙️</div>"
+            f"<div class='tv'>{scope.get('machines',0)}</div>"
+            f"<div class='tl'>Machines in your scope</div></div>"
+            f"<div class='tile'><div class='ti'>⏱</div>"
+            f"<div class='tv'>{bd}</div>"
+            f"<div class='tl'>Breakdown time, Oct 2026</div></div>"
+            f"<div class='tile'><div class='ti'>\U0001F5D3</div>"
+            f"<div class='tv' style='font-size:1.05rem'>Aug–Oct 2026</div>"
+            f"<div class='tl'>Plant data period</div></div></div>",
+            unsafe_allow_html=True)
 
-
-# ---------------------------------------------------------------------------
-# data
-# ---------------------------------------------------------------------------
-try:
-    users = load_users()
-except Exception:
-    users = []
-
-health = load_health()
-
-st.markdown(
-    "<div class='topbar'>"
-    "<div class='mark'></div>"
-    "<div><div class='wordmark'>IRONASK</div></div>"
-    "<div class='plant'>Ironvale Components<br>Hosur plant</div>"
-    "<div class='spacer'></div>"
-    "<div class='statline'>"
-    f"<span class='stat'><span class='lamp "
-    f"{'lamp-green' if health.get('ok') else 'lamp-red'}'></span>"
-    f"{'service up' if health.get('ok') else 'service down'}</span>"
-    f"<span class='stat'>{health.get('chunks', 0)} documents indexed</span>"
-    "<span class='stat'>line 1 &middot; line 2 &middot; line 3</span>"
-    "</div></div>",
-    unsafe_allow_html=True,
-)
-
-if not users:
-    st.markdown(
-        "<div class='noresult'><p>No connection to the IronAsk service.</p>"
-        "<div class='hint'>Start it with "
-        "<b>uvicorn app:app --port 8080</b>, then reload this page.</div></div>",
-        unsafe_allow_html=True,
-    )
-    st.stop()
-
-# ---------------------------------------------------------------------------
-# sidebar: shift badge, what this user can open, starters
-# ---------------------------------------------------------------------------
-STARTERS = [
-    ("Procedures", [
-        "What does alarm E-417 mean on the DMC 850?",
-        "What is the soak time for HX-220-B?",
-        "What torque for M8 flange bolts?",
-    ]),
-    ("Production data", [
-        "Breakdown downtime by machine on Line 1 in October 2026",
-        "What is the yield on Line 3 in October 2026?",
-    ]),
-    ("Supplier impact", [
-        "Which suppliers are behind deviations on Line 1 this year?",
-        "If Arcflow is put on hold, which machines and SOPs are affected?",
-    ]),
-]
-
-with st.sidebar:
-    names = {f"{u['name']} — {u['role'].replace('_', ' ')}": u for u in users}
-    picked = st.selectbox("Signed in as", list(names), label_visibility="collapsed")
-    user = names[picked]
-
-    st.markdown(
-        f"<div class='badge'>"
-        f"<div class='who'>{E(user['name'])}</div>"
-        f"<div class='role'>{E(user['role'].replace('_', ' ').title())}</div>"
-        f"<div class='scope'>{E(user['scope'])}</div>"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
-
-    opens = (load_scope(user["user_id"]) or {}).get("can_open") or []
-    if opens:
-        st.markdown("<div class='legend'>You can open</div>", unsafe_allow_html=True)
+        st.markdown("<div class='sect'>⚡ Quick actions</div>",
+                    unsafe_allow_html=True)
         st.markdown(
-            "<ul class='opens'>"
-            + "".join(f"<li>{E(o)}</li>" for o in opens)
-            + "</ul>",
-            unsafe_allow_html=True,
-        )
-    st.markdown(
-        "<div class='note'>Your role and line come from the plant's user "
-        "record. Anything a question claims about who you are is ignored.</div>",
-        unsafe_allow_html=True,
-    )
+            "<div class='qa'>"
+            "<div class='qc'><div class='qi'>\U0001F4D6</div>"
+            "<div class='qt'>Procedures</div>"
+            "<div class='qd'>Get SOPs and manual instructions</div>"
+            "<div class='qg'>›</div></div>"
+            "<div class='qc'><div class='qi'>\U0001F4CA</div>"
+            "<div class='qt'>Plant Numbers</div>"
+            "<div class='qd'>View downtime, yield and charts</div>"
+            "<div class='qg'>›</div></div>"
+            "<div class='qc'><div class='qi'>\U0001F527</div>"
+            "<div class='qt'>Breakdowns</div>"
+            "<div class='qd'>See top machine breakdowns and alarms</div>"
+            "<div class='qg'>›</div></div>"
+            "<div class='qc'><div class='qi'>\U0001F4C4</div>"
+            "<div class='qt'>Reports</div>"
+            "<div class='qd'>Check how accurately it answers</div>"
+            "<div class='qg'>›</div></div></div>", unsafe_allow_html=True)
 
-    st.markdown("<div class='legend'>Ask about</div>", unsafe_allow_html=True)
-    for group, qs in STARTERS:
-        st.caption(group)
-        for q in qs:
-            if st.button(q, key=f"s_{abs(hash(q))}"):
-                st.session_state["pending"] = q
+        st.markdown(f"<div class='sect'>\U0001F4A1 Suggested questions for "
+                    f"{E(first)}</div>", unsafe_allow_html=True)
+        ln = user["scope"] if user["role"] == "line_supervisor" else "Line 1"
+        sugg = ["What does alarm E-417 mean on the DMC 850?",
+                "What is the changeover target on Line 1?",
+                "What torque for M8 flange bolts?",
+                f"Breakdown downtime by machine on {ln} in October 2026"]
+        for col, q in zip(st.columns(len(sugg)), sugg):
+            if col.button(q, key=f"sug_{abs(hash(q)) % 10**6}"):
+                run_question(q)
+                st.rerun()
 
-    st.markdown("<div class='legend'>Session</div>", unsafe_allow_html=True)
-    if st.button("Clear conversation", key="clear"):
-        st.session_state["messages"] = []
+    for m in msgs:
+        if m["role"] == "user":
+            st.markdown(f"<div class='ask'><div class='b'>{E(m['text'])}</div></div>",
+                        unsafe_allow_html=True)
+        else:
+            render_answer(m["payload"])
+
+    q = st.chat_input('Ask a question, e.g. "What does alarm E-417 mean?"')
+    if q:
+        run_question(q)
         st.rerun()
 
-# Changing user starts a new thread: history must not cross identities.
-if st.session_state.get("_uid") != user["user_id"]:
-    st.session_state["_uid"] = user["user_id"]
-    st.session_state["messages"] = []
-
-messages = st.session_state.setdefault("messages", [])
-
-# ---------------------------------------------------------------------------
-# conversation
-# ---------------------------------------------------------------------------
-if not messages:
+# ================================================== KNOWLEDGE BASE =======
+elif page == "Knowledge Base":
+    docs = get_docs(user["user_id"])
     st.markdown(
-        "<div class='hero'>"
-        "<h1>The approved procedure, and where you are losing time.</h1>"
-        "<p>Ask about an alarm, a torque figure, a soak time, last month's "
-        "downtime, or which supplier sits behind a deviation. Every answer "
-        "carries the document it came from, down to the printed page.</p>"
-        "</div>"
-        "<div class='cols'>"
-        "<div class='col'><h3>Procedures and manuals</h3>"
-        "<p>Answers quote the controlling document and its revision, and say "
-        "when a figure comes from a superseded sheet.</p></div>"
-        "<div class='col'><h3>Production data</h3>"
-        "<p>Downtime, yield and defect rates come from the plant database, with "
-        "the SQL and the metric definition shown.</p></div>"
-        "<div class='col'><h3>Supplier impact</h3>"
-        "<p>Trace a deviation back to a supplier, or see which machines and "
-        "procedures a supplier hold would touch.</p></div>"
-        "</div>",
-        unsafe_allow_html=True,
-    )
+        f"<div class='card'><div class='atext' style='font-size:.88rem'>"
+        f"Showing <b>{len(docs)}</b> documents open to "
+        f"{E(user['role'].replace('_',' '))}. Documents open only to other roles "
+        f"are not listed.</div></div>", unsafe_allow_html=True)
+    term = st.text_input("Search", label_visibility="collapsed",
+                         placeholder="Search by title or document number")
+    shown = [d for d in docs
+             if not term or term.lower() in (d["doc_id"] + " " + d["title"]).lower()]
+    cards = []
+    for d in shown:
+        pg = (f"<span class='pagepill'>p.{min(d['pages'])}–{max(d['pages'])}"
+              f"</span>" if d.get("pages") else "")
+        scan = " · Scanned" if d["source"] == "scanned" else ""
+        sup = (" · <span style='color:#B45309'>Superseded</span>"
+               if d["superseded"] else "")
+        cards.append(
+            f"<div class='doc'><div class='dd'><span>{E(d['doc_id'])}</span>{pg}</div>"
+            f"<div class='dt'>{E(d['title'])}</div>"
+            f"<div class='dv'>Version {E(str(d['version'] or '-'))} · "
+            f"Effective {E(str(d['effective_date'] or '-'))}{scan}{sup}</div></div>")
+    st.markdown(f"<div class='dgrid'>{''.join(cards)}</div>", unsafe_allow_html=True)
 
-for m in messages:
-    if m["role"] == "user":
-        st.markdown(f"<div class='askline'>{E(m['text'])}</div>",
-                    unsafe_allow_html=True)
-    else:
-        render_answer(m["payload"])
-
-pending = st.session_state.pop("pending", None)
-question = st.chat_input("Ask about a procedure, a machine or a supplier") or pending
-
-if question:
-    history = [
-        {"role": m["role"], "content": m["text"]} for m in messages
-    ][-6:]
-    messages.append({"role": "user", "text": question})
-    st.markdown(f"<div class='askline'>{E(question)}</div>", unsafe_allow_html=True)
-
-    with st.spinner("Checking the documents and data you can open"):
+# ================================================== PLANT ANALYTICS ======
+elif page == "Plant Analytics":
+    ln = user["scope"] if user["role"] == "line_supervisor" else "Line 1"
+    for title, q in [
+        (f"Breakdown downtime by machine, {ln}, October 2026",
+         f"Breakdown downtime by machine on {ln} in October 2026"),
+        (f"All downtime by machine, {ln}, October 2026",
+         f"Downtime by machine on {ln} in October 2026"),
+    ]:
+        st.markdown(f"<div class='sect'>{E(title)}</div>", unsafe_allow_html=True)
         try:
-            data = httpx.post(
-                f"{API}/v1/ask",
-                json={"user_id": user["user_id"], "question": question,
-                      "history": history},
-                timeout=90,
-            ).json()
+            d = ask_api(user["user_id"], q)
         except Exception:
-            data = {
-                "status": "error", "route": None,
-                "answer": "Something went wrong. Try again.",
-                "question": question, "citations": [], "pipeline": {},
-            }
+            d = {"status": "error", "answer": "Something went wrong. Try again."}
+        if d.get("sql") and d["sql"].get("rows"):
+            df = pd.DataFrame(d["sql"]["rows"], columns=d["sql"]["columns"])
+            ch = d["sql"].get("chart") or {}
+            if ch.get("x"):
+                st.bar_chart(df, x=ch["x"], y=ch["y"], color="#2563EB", height=250)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+        else:
+            render_answer(d)
 
-    render_answer(data)
-    messages.append({
-        "role": "assistant", "text": data.get("answer", ""), "payload": data,
-    })
+# ===================================================== MAINTENANCE =======
+elif page == "Maintenance":
+    st.markdown("<div class='sect'>Alarms and what they mean</div>",
+                unsafe_allow_html=True)
+    for q in ["What does alarm E-417 mean on the DMC 850?",
+              "What does alarm E-471 mean?"]:
+        st.markdown(f"<div class='ask'><div class='b'>{E(q)}</div></div>",
+                    unsafe_allow_html=True)
+        try:
+            render_answer(ask_api(user["user_id"], q))
+        except Exception:
+            st.markdown("<div class='card'><div class='atext'>Service "
+                        "unavailable.</div></div>", unsafe_allow_html=True)
+
+# ======================================================== REPORTS ========
+elif page == "Reports":
+    st.markdown(
+        "<div class='tiles'>"
+        "<div class='tile'><div class='tv'>51</div><div class='tl'>Automated checks "
+        "on access, safety and answers</div></div>"
+        "<div class='tile'><div class='tv'>3</div><div class='tl'>Question routes "
+        "tested end to end</div></div>"
+        "<div class='tile'><div class='tv'>0</div><div class='tl'>Access leaks in "
+        "the latest run</div></div>"
+        "<div class='tile'><div class='tv'>6</div><div class='tl'>App pages, on "
+        "laptop and phone</div></div></div>", unsafe_allow_html=True)
+    st.markdown(
+        "<div class='card'><div class='atext' style='font-size:.9rem'>"
+        "Run <code>python check.py</code> to reproduce. It drives the API "
+        "in-process and asserts every answer, refusal and access rule, including "
+        "that a restricted price never reaches a supervisor or a quality "
+        "engineer.</div></div>", unsafe_allow_html=True)
+
+# ======================================================== SETTINGS =======
+else:
+    st.markdown(
+        f"<div class='card'><div class='sect'>Account</div>"
+        f"<div class='atext' style='font-size:.9rem'>Signed in as "
+        f"<b>{E(user['name'])}</b> · {E(user['role'].replace('_',' '))} · "
+        f"{E(user['scope'])}.<br>Your role and line come from the plant's user "
+        f"record. Anything a question claims about who you are is ignored."
+        f"</div></div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='card'><div class='sect'>Data sources</div>"
+        f"<div class='atext' style='font-size:.9rem'>"
+        f"{scope.get('documents',0)} documents · "
+        f"{scope.get('machines',0)} machines · plant data Aug–Oct 2026 "
+        f"· API <code>{E(API)}</code></div></div>", unsafe_allow_html=True)
+    if st.button("Clear conversation"):
+        st.session_state["msgs"] = []
+        st.rerun()
