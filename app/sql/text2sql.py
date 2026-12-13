@@ -29,13 +29,19 @@ from app.db import ROLE_LOGIN, role_conn, schema_for_role
 from app.llm import generate
 from app.models import Chart, SqlResult
 from app.sql.chart import pick_chart
-from app.sql.guard import validate
+from app.sql.guard import intent_mismatch, validate
 
 PROMPT_VERSION = "sql-v1.3.0"
 
 MAX_RETURNED_ROWS = 50
 
-METRIC_RULES = """Metric definitions - use these exactly:
+METRIC_RULES = """Columns that DO NOT exist - never reference them:
+- downtime_events has NO duration, minutes or downtime_minutes column. It has
+  start_at and end_at only; the duration must be computed.
+- work_orders has NO yield column. defects has NO rate column.
+- There is no OEE, availability, MTBF or MTTR column anywhere.
+
+Metric definitions - use these exactly:
 - downtime minutes = EXTRACT(EPOCH FROM (end_at - start_at)) / 60
 - breakdown downtime = downtime minutes WHERE category = 'breakdown' only
 - yield = SUM(qty_good)::numeric / NULLIF(SUM(qty_planned), 0)
@@ -209,6 +215,28 @@ class DataAnswer:
     timings_ms: dict = field(default_factory=dict)
 
 
+# A question only needs the rewritten version when it actually contains
+# something to resolve. Supplying it unconditionally does harm: for
+# "Breakdown downtime by machine on Line 1 in October 2026" the 3B rewriter
+# returned "how many breakdowns ...", and that phrasing steered the SQL model
+# to COUNT(*) instead of SUM of minutes. No pronoun, no relative date, no
+# rewrite.
+_NEEDS_RESOLUTION = re.compile(
+    r"\b(it|its|that|this|these|those|the same|there|then|them|he|she|they|"
+    r"last month|this month|next month|last year|this year|last week|"
+    r"this week|yesterday|today|tomorrow|recently|lately|so far)\b",
+    re.I,
+)
+
+
+def _needs_resolution(original: str | None, rewritten: str) -> bool:
+    if not original:
+        return False
+    if original.strip().lower() == rewritten.strip().lower():
+        return False
+    return bool(_NEEDS_RESOLUTION.search(original))
+
+
 def referenced_lines(text: str) -> set[str]:
     out = {f"Line {m}" for m in _LINE_IN_TEXT.findall(text or "")}
     for m in _MACHINE_IN_TEXT.findall(text or ""):
@@ -298,25 +326,67 @@ def _describe(columns, rows, chart: Chart, metric_note: str | None) -> str:
     return body
 
 
-def answer_data(question: str, principal: Principal, trace=None) -> DataAnswer:
-    """Full data route."""
+def answer_data(question: str, principal: Principal, trace=None,
+                original: str | None = None) -> DataAnswer:
+    """Full data route.
+
+    `question` is the rewritten query; `original` is what the user actually
+    typed. Both are used, because the rewrite can silently drop a qualifier
+    that changes the answer: "Breakdown downtime by machine on Line 1" came
+    back as "How many minutes of downtime did each machine on Line 1 have",
+    which produced a query without `category = 'breakdown'` and a number 4.7x
+    too large. Keyword detection and the generation prompt therefore see both.
+    """
     guards: list[str] = []
+    hint = f"{question} {original or ''}".strip()
 
     # 1. Row scope, before any model call. A question about someone else's line
     #    is not a query to be run and then emptied.
-    bad_line = scope_conflict(question, principal)
+    bad_line = scope_conflict(hint, principal)
     if bad_line:
         guards.append(f"row_scope_denied:{bad_line}")
         return DataAnswer(
             status="not_found", answer=settings.MSG_NOT_FOUND, guards=guards,
         )
 
-    note = metric_note_for(question)
+    note = metric_note_for(hint)
+
+    # 1b. Undefined metric: say so instead of generating a query for something
+    #     the schema cannot express. Asked for OEE, the model previously
+    #     produced a four-column cross join whose numbers meant nothing; the
+    #     caveat was correct but the query underneath was not. Naming what is
+    #     available is the honest answer.
+    lowered = hint.lower()
+    undefined = next((m for m in UNDEFINED_METRICS if m in lowered), None)
+    if undefined:
+        guards.append(f"undefined_metric:{undefined}")
+        return DataAnswer(
+            status="answered",
+            answer=(
+                f"{undefined.upper() if len(undefined) <= 4 else undefined.capitalize()}"
+                f" is not defined in this dataset. The measures available are "
+                f"downtime minutes (end_at - start_at), breakdown downtime "
+                f"(category 'breakdown'), yield (qty_good / qty_planned) and "
+                f"defect rate (defect qty / qty_good for the same part and "
+                f"period). Ask for one of those and I can compute it."
+            ),
+            metric_note=note, guards=guards,
+        )
 
     # 2. Generate
     try:
         res = generate(
-            prompt=f"Q: {question}\nSQL:",
+            # The user's own wording leads. A 3B rewriter paraphrases freely,
+            # and for a data question that changes the aggregation: "Breakdown
+            # downtime by machine" came back as "how many breakdowns", turning
+            # a grouped SUM of minutes into a single COUNT. The rewrite is
+            # still supplied, because it is what resolves pronouns and
+            # relative dates in a follow-up.
+            prompt=(f"Q: {original or question}\n"
+                    + (f"(the same question with references resolved: "
+                       f"{question})\n"
+                       if _needs_resolution(original, question) else "")
+                    + "SQL:"),
             system=system_prompt(principal.role),
             model=settings.answer_model,
             max_tokens=320,
@@ -345,6 +415,38 @@ def answer_data(question: str, principal: Principal, trace=None) -> DataAnswer:
     repaired = False
     attempts = 1
 
+    # Intent cross-check before execution: a query that runs cleanly but
+    # measures the wrong thing is worse than one that fails.
+    mismatch = intent_mismatch(hint, sql)
+    if mismatch:
+        guards.append(f"sql_intent_mismatch:{mismatch[:60]}")
+        try:
+            fix = generate(
+                prompt=(
+                    f"Q: {original or question}\n"
+                    f"Your SQL was rejected because {mismatch}.\n"
+                    f"SQL: {sql}\n"
+                    f"Write it again, measuring exactly what the question asks "
+                    f"for. Downtime minutes are "
+                    f"EXTRACT(EPOCH FROM (end_at - start_at)) / 60.\nSQL:"
+                ),
+                system=system_prompt(principal.role),
+                model=settings.answer_model, max_tokens=320,
+            )
+            totals["p"] += fix.prompt_tokens
+            totals["c"] += fix.completion_tokens
+            totals["cost"] += fix.cost_inr
+            g2 = validate(_clean_sql(fix.text), principal.role)
+            if g2.ok and not intent_mismatch(hint, g2.sql):
+                sql = g2.sql
+                repaired = True
+                attempts = 2
+                guards.append("sql_intent_repaired")
+            else:
+                guards.append("sql_intent_mismatch_unresolved")
+        except Exception:
+            guards.append("sql_intent_repair_failed")
+
     # 4. Execute, with one repair attempt using the database's own error text.
     try:
         columns, rows = run_sql(sql, principal)
@@ -353,11 +455,21 @@ def answer_data(question: str, principal: Principal, trace=None) -> DataAnswer:
         attempts = 2
         try:
             res2 = generate(
+                # The repair must restate what is being measured. Left to
+                # "just fix the error", the model replaced a failed
+                # SUM(d.downtime_minutes) with COUNT(*) - which executes
+                # cleanly and answers a different question, the worst possible
+                # outcome.
                 prompt=(
-                    f"Q: {question}\n"
+                    f"Q: {original or question}\n"
                     f"Your previous SQL failed.\n"
                     f"SQL: {sql}\n"
                     f"PostgreSQL error: {db_error}\n"
+                    f"Fix the error WITHOUT changing what is measured or how it "
+                    f"is grouped. If a column does not exist, compute the value "
+                    f"instead of substituting a different measure: downtime "
+                    f"minutes are EXTRACT(EPOCH FROM (end_at - start_at)) / 60, "
+                    f"never COUNT(*).\n"
                     f"Write a corrected single SELECT statement.\nSQL:"
                 ),
                 system=system_prompt(principal.role),
@@ -407,7 +519,7 @@ def answer_data(question: str, principal: Principal, trace=None) -> DataAnswer:
 
     # 6. Zero rows: inside scope is an answer, outside scope is not_found.
     if row_count == 0:
-        bad = scope_conflict(question, principal)
+        bad = scope_conflict(hint, principal)
         if bad:
             return DataAnswer(
                 status="not_found", answer=settings.MSG_NOT_FOUND,

@@ -16,6 +16,7 @@ LIMIT 500 is appended when the model omits it.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import sqlglot
@@ -41,6 +42,49 @@ FORBIDDEN_NODES = (
     exp.TruncateTable, exp.Grant, exp.Command, exp.Transaction, exp.Commit,
     exp.Rollback, exp.Set, exp.Use, exp.Merge, exp.Copy,
 )
+
+
+# Downtime categories a question can name. If one is named, the query must
+# filter on it.
+CATEGORIES = ("breakdown", "planned", "changeover", "material")
+
+_BY_MACHINE = re.compile(r"\bby machine\b|\bper machine\b|\beach machine\b", re.I)
+_BY_LINE = re.compile(r"\bby line\b|\bper line\b|\beach line\b", re.I)
+_DURATION_WORDS = re.compile(r"\bdowntime\b|\bminutes\b|\bhours\b|\btime lost\b", re.I)
+_COUNT_ONLY = re.compile(r"\bcount\s*\(", re.I)
+_SUM = re.compile(r"\bsum\s*\(", re.I)
+
+
+def intent_mismatch(question: str, sql: str) -> str | None:
+    """Does the SQL measure what the question asked for?
+
+    A deterministic cross-check on top of the model, because a 3B generator is
+    at the edge of its ability here and fails in ways that still execute
+    cleanly: dropping `category = 'breakdown'` so every category is summed, or
+    answering "downtime by machine" with COUNT(*) of events instead of a sum of
+    minutes. Both return a plausible table with the wrong numbers, which is the
+    worst kind of wrong.
+
+    Returns a description of the mismatch, or None.
+    """
+    q, s = (question or "").lower(), (sql or "").lower()
+
+    for cat in CATEGORIES:
+        if re.search(rf"\b{cat}\b", q) and f"'{cat}'" not in s:
+            return (f"the question asks about {cat} downtime but the query does "
+                    f"not filter category = '{cat}'")
+
+    if _DURATION_WORDS.search(q) and _COUNT_ONLY.search(s) and not _SUM.search(s):
+        return ("the question asks for an amount of time but the query counts "
+                "rows instead of summing minutes")
+
+    if _BY_MACHINE.search(q) and "machine_id" not in s:
+        return "the question asks for a breakdown by machine but the query does not group by machine_id"
+
+    if _BY_LINE.search(q) and "line" not in s:
+        return "the question asks for a breakdown by line but the query does not reference line"
+
+    return None
 
 
 @dataclass

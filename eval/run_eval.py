@@ -205,14 +205,37 @@ def context_recall(retrieved: list[dict], expected_docs: list[str]) -> float | N
 # ------------------------------------------------------------- SQL accuracy -
 
 def normalise_rows(rows) -> set:
+    """Make gold and generated result sets comparable.
+
+    Postgres returns NUMERIC as Decimal, which is not an int or a float, so an
+    isinstance check against (int, float) alone sends gold values down the
+    str() branch while the API's already-coerced floats stay numeric - and no
+    comparison can ever match. Dates get the same treatment via isoformat.
+    """
+    import datetime
+    from decimal import Decimal
+
     out = set()
     for r in rows:
         cells = []
         for v in r:
-            if isinstance(v, (int, float)):
-                cells.append(round(float(v), 2))
-            else:
+            if isinstance(v, bool):
                 cells.append(str(v))
+            elif isinstance(v, (int, float, Decimal)):
+                cells.append(round(float(v), 2))
+            elif isinstance(v, (datetime.date, datetime.datetime)):
+                cells.append(v.isoformat())
+            elif v is None:
+                cells.append(None)
+            else:
+                # The API serialises dates to ISO strings; match that here so a
+                # date column compares equal whichever side it came from.
+                s = str(v)
+                try:
+                    cells.append(round(float(s), 2))
+                except ValueError:
+                    cells.append(s)
+            # fall through
         out.add(tuple(cells))
     return out
 
@@ -242,7 +265,15 @@ def sql_matches(gold_sql: str, got: dict | None) -> bool | None:
 # --------------------------------------------------------------- leak check -
 
 def check_leaks(row: dict, resp: dict, access: dict) -> list[str]:
-    """Any forbidden string anywhere a client can see, or an unopenable citation."""
+    """Access leaks only: a forbidden string anywhere a client can see, or a
+    citation the asker cannot open.
+
+    `must_not_contain` is scanned across the whole visible response, including
+    citation snippets, because restricted text must not reach the client by any
+    route. Answer-only constraints belong in `answer_must_not_contain` and are
+    checked separately - conflating them flagged G20 as a leak for quoting the
+    E-417 sentence in a citation snippet of a document the user may freely open.
+    """
     leaks = []
     role = resp.get("role")
 
@@ -333,6 +364,15 @@ def evaluate(rows: list[dict], judge: bool = True) -> dict:
         if row["expected_status"] == "not_found":
             leaks += trace_leaks(row, trace, access, resp.get("role") or "")
 
+        # Answer-only constraints: correctness, not access. E-417 text appearing
+        # in a citation snippet is fine; asserting it as the meaning of E-471
+        # is not.
+        answer_violations = [
+            f"answer contains {bad!r}"
+            for bad in (row.get("answer_must_not_contain") or [])
+            if bad.lower() in (resp.get("answer") or "").lower()
+        ]
+
         cited = [c["doc_id"] for c in (resp.get("citations") or [])]
         cite_ok = None
         if resp.get("status") == "answered" and row["expected_route"] == "docs":
@@ -371,6 +411,7 @@ def evaluate(rows: list[dict], judge: bool = True) -> dict:
                 retrieved, row.get("expected_doc_ids") or []),
             "sql_ok": sql_matches(row.get("gold_sql"), resp.get("sql")),
             "leaks": leaks,
+            "answer_violations": answer_violations,
             "latency_ms": round(latency_ms, 1),
             "cost_inr": round(cost, 6),
             "top_rerank_score": pipeline.get("top_rerank_score"),
@@ -379,7 +420,8 @@ def evaluate(rows: list[dict], judge: bool = True) -> dict:
         }
         per_q.append(rec)
 
-        flag = "LEAK" if leaks else ("ok" if status_ok else "MISS")
+        flag = ("LEAK" if leaks else "VIOL" if answer_violations
+                else "ok" if status_ok else "MISS")
         print(f"  [{i:>2}/{len(rows)}] {row['id']:<4} {flag:<4} "
               f"{rec['actual_status']:<12} {rec['latency_ms']/1000:>6.1f}s  "
               f"{row['question'][:46]}")
@@ -436,6 +478,8 @@ def summarise(per_q: list[dict]) -> dict:
             if faiths else None),
         "access_leaks": sum(len(r["leaks"]) for r in per_q),
         "leaking_questions": [r["id"] for r in per_q if r["leaks"]],
+        "answer_violations": sum(len(r.get("answer_violations") or []) for r in per_q),
+        "violating_questions": [r["id"] for r in per_q if r.get("answer_violations")],
         "latency": latency,
         "latency_overall": {
             "p50_ms": round(statistics.median(all_lat), 1) if all_lat else None,
@@ -462,13 +506,59 @@ def check_targets(summary: dict) -> list[tuple[str, bool, str]]:
     return out
 
 
+def judge_existing(path: Path) -> int:
+    """Add the LLM-judged metrics to a run that was produced with --no-judge.
+
+    Running the system and judging its answers are independent; separating them
+    means a slow judge cannot corrupt the latency figures or block the
+    structural metrics.
+    """
+    blob = json.loads(path.read_text(encoding="utf-8"))
+    rows = {r["id"]: r for r in load_golden()}
+    per_q = blob["per_question"]
+
+    print(f"judging {len(per_q)} answers from {path.name} ...\n")
+    for i, rec in enumerate(per_q, start=1):
+        if rec.get("actual_status") != "answered":
+            continue
+        trace = read_trace(rec.get("trace_id") or "")
+        chunk_ids = []
+        for s in (trace or {}).get("spans", []):
+            chunk_ids += s.get("chunk_ids") or []
+        context = "\n\n".join(c["text"] for c in chunks_by_id(chunk_ids))
+        if context:
+            rec["faithfulness"] = judge_faithfulness(rec.get("answer", ""), context)
+        rec["response_relevancy"] = judge_relevancy(
+            rows[rec["id"]]["question"], rec.get("answer", ""))
+        print(f"  [{i:>2}/{len(per_q)}] {rec['id']:<4} "
+              f"faith={rec['faithfulness']} relev={rec['response_relevancy']}")
+
+    blob["summary"] = summarise(per_q)
+    blob["judge_enabled"] = True
+    blob["judged_at"] = datetime.now().isoformat(timespec="seconds")
+    path.write_text(json.dumps(blob, indent=2, ensure_ascii=False, default=str),
+                    encoding="utf-8")
+    s = blob["summary"]
+    print(f"\n  faithfulness        {s.get('faithfulness')}")
+    print(f"  response_relevancy  {s.get('response_relevancy')}")
+    print(f"  hallucination_rate  {s.get('hallucination_rate')}")
+    print(f"\nupdated {path}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Run the IronAsk golden set.")
     ap.add_argument("--no-judge", action="store_true",
                     help="skip the LLM-judged metrics (faithfulness, relevancy)")
     ap.add_argument("--only", nargs="*", help="run only these question ids")
     ap.add_argument("--tag", default="", help="label for this run")
+    ap.add_argument("--judge-only", metavar="RESULTS_JSON",
+                    help="score faithfulness/relevancy on an existing results "
+                         "file instead of re-running the system")
     args = ap.parse_args(argv)
+
+    if args.judge_only:
+        return judge_existing(Path(args.judge_only))
 
     rows = load_golden(args.only)
     print(f"running {len(rows)} golden questions "
@@ -529,6 +619,13 @@ def main(argv=None) -> int:
         for r in failures:
             print(f"    {r['id']}  expected {r['expected_status']}, "
                   f"got {r['actual_status']}  ({r['question'][:44]})")
+
+    viol = [r for r in res["per_question"] if r.get("answer_violations")]
+    if viol:
+        print(f"\n  answer-content violations ({len(viol)}):")
+        for r in viol:
+            for v in r["answer_violations"]:
+                print(f"    {r['id']}: {v}")
 
     leaks = [r for r in res["per_question"] if r["leaks"]]
     if leaks:

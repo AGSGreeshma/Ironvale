@@ -270,7 +270,7 @@ def _data_route(req_id, body, principal, rewritten, tr, pipeline, started):
     from app.sql.text2sql import answer_data
 
     with tr.span("sql.generate") as sp:
-        d = answer_data(rewritten, principal)
+        d = answer_data(rewritten, principal, original=body.question)
         sp.data.update(
             model=d.model, prompt_tokens=d.prompt_tokens,
             completion_tokens=d.completion_tokens, cost_inr=d.cost_inr,
