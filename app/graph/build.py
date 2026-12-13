@@ -246,17 +246,26 @@ def build(use_llm: bool = True) -> dict:
         n["source_doc_ids"].update(srcs)
         return key
 
-    def add_edge(sl, s, rel, dl, d, srcs=(), props=None):
+    def add_edge(sl, s, rel, dl, d, srcs=(), props=None, db_origin=False):
         sk = add_node(sl, s)
         dk = add_node(dl, d)
         k = (sk, rel, dk)
         e = edges.setdefault(k, {
             "src": sk, "rel": rel, "dst": dk, "props": {},
-            "source_doc_ids": set(),
+            "source_doc_ids": set(), "db_origin": False,
         })
         if props:
             e["props"].update(props)
-        e["source_doc_ids"].update(srcs)
+        if db_origin:
+            e["db_origin"] = True
+        # A fact the database already establishes stays readable by everyone.
+        # Without this, a QDR corroborating "HX-220-B is supplied by Arcflow"
+        # would ADD that QDR to the edge's provenance and so make a
+        # database-known supply relationship unreadable to anyone who cannot
+        # open the QDR - which is how HX-180-A stayed visible to a supervisor
+        # while HX-220-B silently vanished.
+        if not e["db_origin"]:
+            e["source_doc_ids"].update(srcs)
         return k
 
     # ---- 1. structural facts from the database
@@ -271,7 +280,7 @@ def build(use_llm: bool = True) -> dict:
         )
         for mid, part in cur.fetchall():
             add_node("Part", part)
-            add_edge("Machine", mid, "RUNS", "Part", part)
+            add_edge("Machine", mid, "RUNS", "Part", part, db_origin=True)
 
         cur.execute(
             "SELECT part_no, supplier, valid_from FROM supplier_parts"
@@ -283,7 +292,7 @@ def build(use_llm: bool = True) -> dict:
             # Deliberately no price on the graph: the graph is readable by roles
             # that may not see unit_price_inr.
             add_edge("Part", part, "SUPPLIED_BY", "Supplier", supplier,
-                     props={"valid_from": str(valid_from)})
+                     props={"valid_from": str(valid_from)}, db_origin=True)
 
     known_machines = {m[0] for m in machine_rows}
     known_parts = {k.split(":", 1)[1] for k in nodes if k.startswith("Part:")}
@@ -402,12 +411,22 @@ def write_neo4j(nodes: dict, edges: dict) -> dict:
                 "FOR (n:Entity) REQUIRE n.node_key IS UNIQUE"
             )
             for n in nodes.values():
+                # Scalar props are also written as top-level properties so the
+                # query templates can filter on them in Cypher (m.line = $line).
+                # A JSON blob alone would force filtering in Python, which would
+                # mean pulling rows the caller may not be allowed to see.
+                flat = {
+                    k: v for k, v in n["props"].items()
+                    if isinstance(v, (str, int, float, bool)) and v != ""
+                }
                 s.run(
                     f"MERGE (x:Entity:{n['label']} {{node_key: $key}}) "
                     "SET x.name = $name, x.label = $label, "
-                    "    x.source_doc_ids = $srcs, x.props = $props",
+                    "    x.source_doc_ids = $srcs, x.props_json = $props, "
+                    "    x += $flat",
                     key=n["node_key"], name=n["name"], label=n["label"],
                     srcs=n["source_doc_ids"], props=json.dumps(n["props"]),
+                    flat=flat,
                 )
             for e in edges.values():
                 s.run(

@@ -10,3 +10,5 @@ eval/results/traces.jsonl
 corpus/scanned/*.pdf
 !corpus/scanned/.gitkeep
 .ruff_cache/
+eval/results/_run*.log
+.cache/

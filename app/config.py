@@ -62,6 +62,7 @@ class Settings:
     anthropic_api_key = os.getenv("ANTHROPIC_API_KEY", "")
 
     # ---- Retrieval
+    model_cache_dir = ROOT / os.getenv("FASTEMBED_CACHE", ".cache/models")
     embed_model = os.getenv("EMBED_MODEL", "BAAI/bge-small-en-v1.5")
     rerank_model = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-base")
     retrieve_top_k = _i("RETRIEVE_TOP_K", 20)
@@ -113,6 +114,7 @@ def get_settings() -> Settings:
     s = Settings()
     s.llm_cache_dir.mkdir(parents=True, exist_ok=True)
     s.index_dir.mkdir(parents=True, exist_ok=True)
+    s.model_cache_dir.mkdir(parents=True, exist_ok=True)
     s.trace_file.parent.mkdir(parents=True, exist_ok=True)
     return s
 
